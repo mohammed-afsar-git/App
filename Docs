@@ -1,0 +1,2581 @@
+import {
+  App,
+  AppContext,
+  PollResponse,
+  ExecutionPayload,
+  Field,
+  FieldType,
+  ControlType,
+  DataPayload,
+  PickListValue,
+  ObjectDefinitions,
+  PickLists,
+} from "../src/dsl/konnectify-dsl";
+
+// #region Constants
+const GOOGLE_DOCS_API_BASE_URL = "https://docs.googleapis.com/v1";
+const GOOGLE_DRIVE_API_BASE_URL = "https://www.googleapis.com/drive/v3";
+const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
+// #endregion
+
+// #region Helpers
+/**
+ * Robust API helper with defensive handling for plain-object responses
+ */
+async function makeGoogleCall(
+  context: AppContext,
+  baseUrl: string,
+  endpoint: string,
+  method: string,
+  body: any = null,
+  params: Record<string, string | number | boolean> | null = null
+): Promise<{ data?: any; error?: any; statusCode: number }> {
+  if (!context.auth) {
+    context.logger.error("Missing authentication context");
+    return { error: { message: "Missing authentication context" }, statusCode: 401 };
+  }
+
+  const authObj = context.auth as any;
+  const access_token = authObj.access_token;
+
+  if (!access_token) {
+    context.logger.error("Missing access_token in authentication context");
+    return { error: { message: "Missing access_token in authentication context" }, statusCode: 401 };
+  }
+
+  let url: URL;
+  try {
+    url = new URL(`${baseUrl}${endpoint}`);
+  } catch (urlError: any) {
+    context.logger.error(`Failed to construct URL: ${urlError.message}`);
+    return { error: { message: `Invalid URL: ${urlError.message}` }, statusCode: 400 };
+  }
+
+  if (params) {
+    Object.keys(params).forEach((key) => {
+      url.searchParams.append(key, String(params[key]));
+    });
+  }
+
+  const requestHeaders = {
+    Authorization: `Bearer ${access_token}`,
+    "Content-Type": "application/json",
+  };
+
+  const requestBody = body ? JSON.stringify(body) : undefined;
+
+  let response: any;
+  try {
+    response = await context.fetch(url.toString(), {
+      method,
+      headers: requestHeaders,
+      body: requestBody,
+    });
+  } catch (fetchError: any) {
+    context.logger.error(`Fetch failed: ${fetchError?.message}`);
+    return { error: { message: `Fetch failed: ${fetchError?.message}` }, statusCode: 500 };
+  }
+
+  const resObj = response as any;
+  const rawStatus = resObj.status;
+  const rawOk = resObj.ok;
+  const statusText = resObj.statusText;
+
+  const status = rawStatus !== undefined ? rawStatus : 200;
+  const ok = rawOk !== undefined ? rawOk : (status >= 200 && status < 300);
+
+  if (status === 204) {
+    return { data: { success: true }, statusCode: 204 };
+  }
+
+  let responseData: any;
+  try {
+    if (typeof response.json === 'function') {
+      responseData = await response.json();
+    } else {
+      responseData = resObj;
+    }
+  } catch (parseError: any) {
+    context.logger.error(`Failed to parse JSON: ${parseError?.message}`);
+    try {
+      if (typeof response.text === 'function') {
+        const text = await response.text();
+        responseData = { rawText: text };
+      } else {
+        responseData = {};
+      }
+    } catch (textError: any) {
+      context.logger.error(`Failed to get text response: ${textError?.message}`);
+      responseData = {};
+    }
+  }
+
+  if (!ok) {
+    context.logger.error(`API call failed with status ${status}: ${statusText}`);
+    return {
+      error: responseData?.error || { message: "API Error", status, statusText, fullResponse: responseData },
+      statusCode: status,
+    };
+  }
+
+  return { data: responseData, statusCode: status };
+}
+
+/**
+ * Fetches Google Docs for the "Document Name" picklist.
+ */
+async function getDocumentsPicklist(context: AppContext): Promise<PickListValue[]> {
+  if (!context || !context.logger) {
+    return [];
+  }
+
+  const query = "mimeType='application/vnd.google-apps.document' and trashed=false";
+  const baseUrl = GOOGLE_DRIVE_API_BASE_URL;
+  const endpoint = "/files";
+  const method = "GET";
+  const params = {
+    q: query,
+    fields: "files(id, name)",
+    pageSize: 100
+  };
+
+  let result: any;
+  try {
+    result = await makeGoogleCall(context, baseUrl, endpoint, method, null, params);
+  } catch (callError: any) {
+    context.logger.error(`Failed to fetch documents: ${callError?.message}`);
+    return [];
+  }
+
+  if (!result || result.error) {
+    if (result?.error) {
+      context.logger.error(`API call returned error: ${JSON.stringify(result.error)}`);
+    }
+    return [];
+  }
+
+  if (!result.data?.files || !Array.isArray(result.data.files)) {
+    return [];
+  }
+
+  if (result.data.files.length === 0) {
+    return [];
+  }
+
+  const picklist: PickListValue[] = [];
+  try {
+    result.data.files.forEach((file: any) => {
+      if (!file) return;
+      picklist.push({
+        label: file.name || "Untitled Document",
+        value: file.id
+      });
+    });
+  } catch (mapError: any) {
+    context.logger.error(`Failed to map files to picklist: ${mapError?.message}`);
+    return [];
+  }
+
+  return picklist;
+}
+
+/**
+ * Fetches the first document ID from the authenticated user's owned documents for sample data
+ */
+async function getFirstUserDocumentId(context: AppContext): Promise<string | null> {
+  if (!context || !context.logger) {
+    return null;
+  }
+
+  // Filter for documents owned by the authenticated user (not shared documents)
+  const query = "mimeType='application/vnd.google-apps.document' and trashed=false and 'me' in owners";
+  const result = await makeGoogleCall(context, GOOGLE_DRIVE_API_BASE_URL, "/files", "GET", null, {
+    q: query,
+    fields: "files(id, name)",
+    pageSize: 1,
+    orderBy: "modifiedTime desc"
+  });
+
+  if (result.error || !result.data?.files || !Array.isArray(result.data.files) || result.data.files.length === 0) {
+    return null;
+  }
+
+  return result.data.files[0]?.id || null;
+}
+
+/**
+ * Generates schema fields from an object structure
+ */
+function flattenAndGenerateSchema(obj: Record<string, any>): Field[] {
+  const result: Field[] = [];
+
+  const resolveField = (key: string, value: any): Field => {
+    // Primitive types
+    if (
+      value === null ||
+      typeof value === "string" ||
+      typeof value === "number" ||
+      typeof value === "boolean"
+    ) {
+      return {
+        name: key,
+        label: key,
+        type: typeof value === "boolean" ? "boolean" : typeof value === "number" ? "number" : "string",
+        control_type: "text",
+        optional: true
+      };
+    }
+
+    // Arrays
+    if (Array.isArray(value)) {
+      const first = value[0];
+
+      // Array of objects
+      if (first && typeof first === "object" && !Array.isArray(first)) {
+        return {
+          name: key,
+          label: key,
+          type: "array",
+          optional: true,
+          properties: Object.entries(first).map(([k, v]) =>
+            resolveField(k, v)
+          )
+        };
+      }
+
+      // Array of primitives
+      return {
+        name: key,
+        label: key,
+        type: "array",
+        optional: true
+      };
+    }
+
+    // Nested object
+    if (typeof value === "object") {
+      return {
+        name: key,
+        label: key,
+        type: "object",
+        optional: true,
+        properties: Object.entries(value).map(([k, v]) =>
+          resolveField(k, v)
+        )
+      };
+    }
+
+    // Fallback
+    return {
+      name: key,
+      label: key,
+      type: "string",
+      control_type: "text",
+      optional: true
+    };
+  };
+
+  for (const [key, value] of Object.entries(obj)) {
+    result.push(resolveField(key, value));
+  }
+
+  return result;
+}
+
+
+/**
+ * Fetches list of folders for picklists
+ */
+async function getFoldersPicklist(context: AppContext): Promise<PickListValue[]> {
+  const query = "mimeType='application/vnd.google-apps.folder' and trashed=false";
+  const result = await makeGoogleCall(context, GOOGLE_DRIVE_API_BASE_URL, "/files", "GET", null, {
+    q: query,
+    fields: "files(id, name)",
+  });
+
+  if (result.data?.files) {
+    return result.data.files.map((f: any) => ({ label: f.name, value: f.id }));
+  }
+  return [];
+}
+async function getDrivesPicklist(context: AppContext): Promise<PickListValue[]> {
+  const res = await makeGoogleCall(context, GOOGLE_DRIVE_API_BASE_URL, "/drives", "GET");
+  const drives = (res.data?.drives || []).map((d: any) => ({ label: d.name, value: d.id }));
+  drives.unshift({ label: "My Google Drive", value: "root" });
+  return drives;
+}
+async function pollDocuments(context: AppContext, folderId?: string, specificDocId?: string): Promise<PollResponse> {
+  const since = (context.payload.data.since as string) || new Date(Date.now() - 5 * 60 * 1000).toISOString();
+  const till = (context.payload.data.till as string) || new Date().toISOString();
+
+  let query = "mimeType='application/vnd.google-apps.document' and trashed=false";
+  if (folderId) query += ` and '${folderId}' in parents`;
+  if (specificDocId) query += ` and id='${specificDocId}'`;
+
+  const params: any = {
+    q: query,
+    orderBy: "modifiedTime desc",
+    fields: "files(id, name, mimeType, modifiedTime, createdTime, parents)",
+    pageSize: 100,
+  };
+
+  const response = await makeGoogleCall(context, GOOGLE_DRIVE_API_BASE_URL, "/files", "GET", null, params);
+  const records = response.data?.files || [];
+
+  const filtered = records.filter((r: any) => {
+    const time = new Date(r.modifiedTime);
+    return time > new Date(since) && time <= new Date(till);
+  });
+
+  return {
+    since,
+    till,
+    hasMore: false,
+    cursor: {},
+    records: filtered,
+  };
+}
+async function formatDocumentForMapping(context: AppContext, fileId: string): Promise<any> {
+  const authObj = context.auth as any;
+  const access_token = authObj.access_token;
+
+  // 1. Fetch rich metadata and content exports concurrently
+  const [v2Res, htmlRes, textRes] = await Promise.all([
+    makeGoogleCall(context, "https://www.googleapis.com/drive/v2", `/files/${fileId}`, "GET"),
+    context.fetch(`https://www.googleapis.com/drive/v3/files/${fileId}/export?mimeType=text/html`),
+    context.fetch(`https://www.googleapis.com/drive/v3/files/${fileId}/export?mimeType=text/plain`)
+  ]);
+
+  const file = v2Res.data || {};
+  const htmlContent = htmlRes.ok ? await htmlRes.text() : "";
+  const plainTextContent = textRes.ok ? await textRes.text() : "";
+
+  // 2. Map to the exact flattened schema provided in the user sample
+  const richOutput: any = {
+    Title: file.title || "Untitled Document",
+    ID: file.id || fileId,
+    "Owners Display Name": file.owners?.[0]?.displayName || "",
+    "Owners Email Address": file.owners?.[0]?.emailAddress || "",
+    "Owners Is Authenticated": file.owners?.[0]?.isAuthenticatedUser || false,
+    "Owners Kind": "drive#user",
+    "Owners Permission": file.owners?.[0]?.permissionId || "",
+    "Owners Picture Url": file.owners?.[0]?.picture?.url || "",
+    "Owner Names": file.owners?.map((o: any) => o.displayName).join(", ") || "",
+    "Last Modifying User Name": file.lastModifyingUserName || "",
+    "Last Modifying User Display Name": file.lastModifyingUser?.displayName || "",
+    "Last Modifying User Is Authenticated": file.lastModifyingUser?.isAuthenticatedUser || false,
+    Owners: file.owners || [],
+    Shared: file.shared || false,
+    Spaces: file.spaces || ["drive"],
+    Etag: file.etag,
+    Kind: "drive#file",
+    Parents: file.parents || [],
+    "Web Content Link": file.webContentLink || "",
+    "Alternate Link": file.alternateLink || `https://docs.google.com/document/d/${fileId}/edit`,
+    "App Data Contents": false,
+    "Capabilities Can Copy": file.capabilities?.canCopy ?? true,
+    "Capabilities Can Edit": file.capabilities?.canEdit ?? true,
+    "Copy Requires Writer Permission": file.copyRequiresWriterPermission || false,
+    Copyable: file.copyable ?? true,
+    Editable: file.editable ?? true,
+    "Explicitly Trashed": file.explicitlyTrashed || false,
+    "Labels Hidden": file.labels?.hidden || false,
+    "Labels Restricted": file.labels?.restricted || false,
+    "Labels Starred": file.labels?.starred || false,
+    "Labels Trashed": file.labels?.trashed || false,
+    "Labels Viewed": file.labels?.viewed || true,
+
+    // Content Mapping
+    "File Raw Html Content": htmlContent,
+    "File Raw Plaintext Content": plainTextContent,
+
+    // Hydration Strings for Platform File Objects
+    "File": `hydrate|||${fileId}|||docx|||hydrate`,
+    "File Rtf": `hydrate|||${fileId}|||rtf|||hydrate`,
+    "File Odt": `hydrate|||${fileId}|||odt|||hydrate`,
+    "File Html": `hydrate|||${fileId}|||html|||hydrate`,
+    "File Pdf": `hydrate|||${fileId}|||pdf|||hydrate`,
+    "File Txt": `hydrate|||${fileId}|||txt|||hydrate`,
+    "File Docx": `hydrate|||${fileId}|||docx|||hydrate`,
+    "Search Was Found Status": true
+  };
+
+  return richOutput;
+}
+// #endregion
+
+const googledocs: any = {
+  id: "googledocs-1.0.0",
+  name: "Google Docs",
+  description: "Create, manage, and automate Google Documents.",
+  version: "1.0.0",
+  iconUrl: "https://static.konnectify.com/icons/google-docs.png",
+  appType: "App",
+  category: ["Productivity"],
+  tags: ["google", "docs", "editor", "word"],
+  has_actions: true,
+  has_triggers: true,
+  connection: {
+    fields: [],
+    credentials: [
+      { name: "client_id", label: "Client ID", type: "string", required: { value: true, message: "Required" } },
+      { name: "client_secret", label: "Client Secret", type: "string", required: { value: true, message: "Required" } },
+    ],
+    auth: {
+      type: "oauth2",
+      client_id: "{{client_id}}",
+      client_secret: "{{client_secret}}",
+      authorization_url: "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=consent&response_type=code&client_id={{client_id}}&redirect_uri={{redirect_uri}}&scope=https://www.googleapis.com/auth/documents https://www.googleapis.com/auth/drive",
+      token_url: GOOGLE_TOKEN_URL,
+      noopener: true,
+      
+      authorize: async (context: AppContext) => {
+        const { client_id, client_secret, redirect_uri, code } = context.auth as any;
+        const response = await context.fetch(GOOGLE_TOKEN_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ 
+            client_id, 
+            client_secret, 
+            code, 
+            redirect_uri, 
+            grant_type: "authorization_code" 
+          }),
+        });
+        
+        if (!response.ok) {
+          const errorText = await response.text();
+          throw new Error(`Token generation failed: ${errorText}`);
+        }
+
+        const data = await response.json();
+        
+        // ✅ PATCHED: Return relative seconds (e.g., 3300) instead of absolute timestamp
+        return { 
+          access_token: data.access_token, 
+          refresh_token: data.refresh_token, 
+          expires_at: data.expires_in - 300, // Relative duration (55 minutes)
+        };
+      },
+
+      refresh: async (context: AppContext) => {
+        const { client_id, client_secret, refresh_token } = context.auth as any;
+        const response = await context.fetch(GOOGLE_TOKEN_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ 
+            client_id, 
+            client_secret, 
+            refresh_token, 
+            grant_type: "refresh_token" 
+          }),
+        });
+        
+        if (!response.ok) {
+          const errorText = await response.text();
+          throw new Error(`Token refresh failed: ${errorText}`);
+        }
+
+        const data = await response.json();
+        
+        // ✅ PATCHED: Relative seconds and fallback for refresh_token
+        return { 
+          access_token: data.access_token, 
+          refresh_token: data.refresh_token || refresh_token, // Google may not return a new refresh token
+          expires_at: data.expires_in - 300, // Relative duration
+        };
+      },
+    }
+  },
+
+  test: async (context: AppContext) => {
+    const res = await makeGoogleCall(context, GOOGLE_DRIVE_API_BASE_URL, "/about?fields=user", "GET");
+    return res.statusCode === 200;
+  },
+
+  triggers: {
+    new_document: {
+      id: "new_document",
+      name: "New Document",
+      title: "New Document",
+      type: "poll",
+      display_priority: 1,
+      subtitle: "Triggers when a new document is created.",
+      description: "Polls for new Google Docs and returns rich metadata and content for mapping.",
+      help: "Triggers when a new Google Doc is detected anywhere in your drive.",
+      has_config_fields: false,
+      dedup: (record: any) => record.ID,
+      poll: async (context: AppContext) => {
+        const pollRes = await pollDocuments(context);
+        // Enrich every record with the rich mapping format
+        const richRecords = await Promise.all(
+          pollRes.records.map(async (r: any) => await formatDocumentForMapping(context, r.id))
+        );
+        return { ...pollRes, records: richRecords };
+      },
+      output_schema: {
+        fields: async (context: AppContext) => {
+          const docId = await getFirstUserDocumentId(context);
+          if (!docId) {
+            context.logger?.warn("No documents found for sample schema generation");
+            return [];
+          }
+          const sample = await formatDocumentForMapping(context, docId);
+          return flattenAndGenerateSchema(sample);
+        }
+      },
+      sample: async (context: AppContext) => {
+        const docId = await getFirstUserDocumentId(context);
+        if (!docId) {
+          context.logger?.warn("No documents found for sample data");
+          return { error: "No documents found. Please create a document first." };
+        }
+        return await formatDocumentForMapping(context, docId);
+      }
+    },
+    new_document_in_folder: {
+      id: "new_document_in_folder",
+      name: "New Document in Folder",
+      title: "New Document in Folder",
+      type: "poll",
+      display_priority: 2,
+      subtitle: "Triggers when a document is added to a specific folder.",
+      description: "Monitors a folder for new Google Docs with rich output mapping.",
+      has_config_fields: true,
+      
+      config_fields: {
+        fields: async (context: AppContext): Promise<Field[]> => {
+          // Use Promise.all to fetch folders and dynamic drives concurrently
+          const [folders, drives] = await Promise.all([
+            getFoldersPicklist(context),
+            getDrivesPicklist(context)
+          ]);
+
+          return [
+            {
+              name: "driveId",
+              label: "Drive",
+              type: "string",
+              control_type: "select",
+              optional: true,
+              pick_list: drives, // Dynamic selection from helper
+              default: "root"
+            },
+            {
+              name: "folderId",
+              label: "Folder",
+              type: "string",
+              control_type: "select",
+              optional: false,
+              pick_list: folders,
+              default: "root",
+              hint: "Select the specific folder to monitor for new Google Docs."
+            }
+          ];
+        }
+      },
+
+      dedup: (record: any) => record.ID,
+
+      poll: async (context: AppContext): Promise<PollResponse> => {
+        const { folderId } = context.payload.config_fields as any;
+        
+        // Execute polling with the selected folder filter
+        const pollRes = await pollDocuments(context, folderId);
+        
+        // Enrich discovery records with full flattened metadata and content
+        const richRecords = await Promise.all(
+          pollRes.records.map(async (r: any) => await formatDocumentForMapping(context, r.id))
+        );
+        
+        return { ...pollRes, records: richRecords };
+      },
+
+      output_schema: {
+        fields: async (context: AppContext) => {
+          // Schema matches the rich enriched mapping format
+          const docId = await getFirstUserDocumentId(context);
+          if (!docId) {
+            context.logger?.warn("No documents found for sample schema generation");
+            return [];
+          }
+          const sample = await formatDocumentForMapping(context, docId);
+          return flattenAndGenerateSchema(sample);
+        }
+      },
+
+      sample: async (context: AppContext): Promise<any> => {
+        // Async sample function to prevent "instance of Object" errors
+        const docId = await getFirstUserDocumentId(context);
+        if (!docId) {
+          context.logger?.warn("No documents found for sample data");
+          return { error: "No documents found. Please create a document first." };
+        }
+        return await formatDocumentForMapping(context, docId);
+      }
+    },
+    updated_document: {
+      id: "updated_document",
+      name: "Update Document",
+      title: "Update Document",
+      type: "poll",
+      display_priority: 3,
+      subtitle: "Triggers when a specific document is modified.",
+      description: "Monitors a specific document and triggers when its content or metadata changes.",
+      has_config_fields: true,
+      config_fields: {
+        fields: async (context: AppContext) => [
+          { 
+            name: "documentId", 
+            label: "Document", 
+            type: "string", 
+            control_type: "select", 
+            optional: false, 
+            pick_list: await getDocumentsPicklist(context)
+          }
+        ]
+      },
+      // ✅ Use Revision ID or Modified Date for precise deduplication
+      dedup: (record: any) => record ? `${record["ID"]}_${record["Revision ID"] || record["Modified Date"]}` : Date.now().toString(),
+      poll: async (context: AppContext) => {
+        const config = context.payload.config_fields as any;
+        const documentId = config?.documentId;
+        const since = context.payload.since; // ISO string of last poll time
+
+        if (!documentId) return { records: [], hasMore: false };
+
+        // Step 1: Fetch metadata for the specific document using Drive V2
+        // We use V2 to get a clean 'modifiedDate' and 'version'
+        const res = await makeGoogleCall(context, "https://www.googleapis.com/drive/v2", `/files/${documentId}`, "GET");
+
+        if (res.error) {
+          context.logger?.error(`Poll failed for doc ${documentId}: ${res.error}`);
+          return { records: [], hasMore: false };
+        }
+
+        const file = res.data;
+        const modifiedDate = file.modifiedDate;
+
+        // Step 2: Logic - only trigger if modification is newer than our last check
+        // If it's the very first poll, we usually return the current state as a record
+        const isNewUpdate = !since || new Date(modifiedDate) > new Date(since);
+
+        if (!isNewUpdate) {
+          return { records: [], hasMore: false };
+        }
+
+        // Step 3: Enriched mapping data
+        try {
+          const richData = await formatDocumentForMapping(context, documentId);
+          
+          // Ensure the data is a valid object before returning
+          if (richData && typeof richData === 'object') {
+            richData["Search Was Found Status"] = true;
+            return {
+              records: [richData], // Return as single-item array
+              hasMore: false
+            };
+          }
+        } catch (e) {
+          context.logger?.error(`Rich mapping failed: ${e}`);
+        }
+
+        // Fallback: Always return a valid JSON object to avoid the "undefined" error
+        return {
+          records: [{
+            "ID": file.id,
+            "Document ID": file.id,
+            "Document Title": file.title,
+            "Modified Date": file.modifiedDate,
+            "Revision ID": file.version || file.etag,
+            "Search Was Found Status": true
+          }],
+          hasMore: false
+        };
+      },
+      output_schema: {
+        fields: async (context: AppContext) => {
+          const sample = await formatDocumentForMapping(context, "1c3rBhnFnKCKgQHi5QTrF6WFaLZUdkxQZM22P1LaakNc");
+          return flattenAndGenerateSchema(sample);
+        }
+      },
+      sample: async (context: AppContext) => {
+        const config = context.payload.config_fields as any;
+        const docId = config?.documentId || await getFirstUserDocumentId(context);
+        if (!docId) return { error: "No document selected." };
+        return await formatDocumentForMapping(context, docId);
+      }
+    }
+  },
+  actions: {
+    create_document_from_template: {
+      id: "create_document_from_template",
+      name: "Create Document From Template",
+      title: "Create Document From Template",
+      subtitle: "Create a new doc based on an existing one with dynamic fields.",
+      description: "Copies a template and replaces {{placeholder}} tags. Dynamic fields load automatically based on the template content.",
+      display_priority: 11,
+      help: "Select your template in 'Config' first. Dynamic tags will then appear in the 'Input' tab.",
+      batch: false,
+      batch_size: 0,
+      bulk: false,
+      deprecated: false,
+      cursor_enabled: false,
+      has_config_fields: true,
+      retry_on_request: ["POST"],
+      retry_on_response: [500, 502, 503, 504],
+      max_retries: 1,
+
+      config_fields: {
+        fields: async (context: AppContext): Promise<Field[]> => {
+          // Use Promise.all for concurrent picklist loading
+          const [folders, documents, drives] = await Promise.all([
+            getFoldersPicklist(context),
+            getDocumentsPicklist(context),
+            getDrivesPicklist(context)
+          ]);
+
+          return [
+            {
+              name: "templateId",
+              label: "Template Document",
+              type: "string",
+              control_type: "select",
+              optional: false,
+              pick_list: documents,
+              hint: "Select the document to use as a template."
+            }
+          ];
+        }
+      },
+
+      input_schema: {
+        fields: async (context: AppContext): Promise<Field[]> => {
+          const config = context.payload.config_fields as any;
+          const templateId = config?.templateId;
+
+          const [folders, templateDocRes] = await Promise.all([
+            getFoldersPicklist(context),
+            templateId ? makeGoogleCall(context, GOOGLE_DOCS_API_BASE_URL, `/documents/${templateId}`, "GET") : Promise.resolve({ data: null })
+          ]);
+
+          const fields: Field[] = [
+            {
+              name: "newFileName",
+              label: "New Document Name",
+              type: "string",
+              control_type: "text",
+              optional: false,
+              hint: "The title for the newly created document."
+            },
+            {
+              name: "newFolderId",
+              label: "Folder for new Document",
+              type: "string",
+              control_type: "select",
+              optional: true,
+              pick_list: folders,
+              default: "root"
+            },
+            {
+              name: "unusedFields",
+              label: "Unused Fields Preference",
+              type: "string",
+              control_type: "select",
+              optional: true,
+              pick_list: [
+                { label: "Keep", value: "keep" },
+                { label: "Remove", value: "remove" }
+              ],
+              default: "keep"
+            },
+            {
+              name: "imageUri",
+              label: "Insert Inline Image (Image URL)",
+              type: "string",
+              control_type: "text",
+              optional: true,
+              hint: "Public URL of an image to insert."
+            },
+            {
+              name: "imageIndex",
+              label: "Image location (Index)",
+              type: "number",
+              control_type: "number",
+              optional: true,
+              default: "1"
+            }
+          ];
+
+          if (templateDocRes?.data) {
+            const bodyText = JSON.stringify(templateDocRes.data);
+            const regex = /{{([^{}]+)}}/g;
+            let match;
+            const placeholders = new Set<string>();
+            while ((match = regex.exec(bodyText)) !== null) {
+              placeholders.add(match[1].trim());
+            }
+
+            placeholders.forEach((tag) => {
+              fields.push({
+                name: `tag_${tag}`, 
+                label: tag.charAt(0).toUpperCase() + tag.slice(1),
+                type: "string",
+                control_type: "text",
+                optional: true,
+                hint: `Value to replace {{${tag}}}`
+              });
+            });
+          }
+
+          return fields;
+        }
+      },
+
+      output_schema: {
+        fields: async (context: AppContext): Promise<Field[]> => {
+          // Schema matches the rich enriched mapping format
+          const sample = await formatDocumentForMapping(context, "1c3rBhnFnKCKgQHi5QTrF6WFaLZUdkxQZM22P1LaakNc");
+          return flattenAndGenerateSchema(sample);
+        }
+      },
+
+      execute: async (context: AppContext): Promise<ExecutionPayload> => {
+        const config = context.payload.config_fields as any;
+        const data = context.payload.data as any;
+
+        if (!config?.templateId) {
+          return { statusCode: 400, data: { error: "Template ID is required." } };
+        }
+
+        // Fetch template content and copy template concurrently
+        const [copyResult, templateDocRes] = await Promise.all([
+          makeGoogleCall(context, "https://www.googleapis.com/drive/v3", `/files/${config.templateId}/copy`, "POST", {
+            name: data.newFileName || "New Document",
+            parents: data.newFolderId && data.newFolderId !== "root" ? [data.newFolderId] : undefined
+          }),
+          makeGoogleCall(context, GOOGLE_DOCS_API_BASE_URL, `/documents/${config.templateId}`, "GET")
+        ]);
+
+        if (copyResult.error || !copyResult.data?.id) {
+          return { statusCode: copyResult.statusCode || 500, data: { error: copyResult.error || "Failed to copy template" } };
+        }
+        
+        const newDocId = copyResult.data.id;
+        const requests: any[] = [];
+
+        // ✅ FIX: Scan template content to find ALL placeholders for removal logic
+        if (templateDocRes?.data) {
+          const bodyText = JSON.stringify(templateDocRes.data);
+          const regex = /{{([^{}]+)}}/g;
+          let match;
+          const templateTags = new Set<string>();
+          while ((match = regex.exec(bodyText)) !== null) {
+            templateTags.add(match[1].trim());
+          }
+
+          // Handle every tag found in the template
+          templateTags.forEach((tagName) => {
+            const userValue = data[`tag_${tagName}`];
+            
+            if (userValue !== undefined && userValue !== null && userValue !== "") {
+              // Replace with user provided value
+              requests.push({
+                replaceAllText: {
+                  containsText: { text: `{{${tagName}}}`, matchCase: true },
+                  replaceText: String(userValue)
+                }
+              });
+            } else if (data.unusedFields === "remove") {
+              // User requested removal of tags with no input
+              requests.push({
+                replaceAllText: {
+                  containsText: { text: `{{${tagName}}}`, matchCase: true },
+                  replaceText: ""
+                }
+              });
+            }
+          });
+        }
+
+        if (data.imageUri) {
+          requests.push({
+            insertInlineImage: {
+              uri: data.imageUri,
+              location: { index: Number(data.imageIndex) || 1 }
+            }
+          });
+        }
+
+        if (requests.length > 0) {
+          await makeGoogleCall(context, GOOGLE_DOCS_API_BASE_URL, `/documents/${newDocId}:batchUpdate`, "POST", { requests });
+        }
+
+        // Return the rich mapping schema
+        const richData = await formatDocumentForMapping(context, newDocId);
+        return { statusCode: 200, data: richData };
+      }
+    },
+    create_a_document_from_text: {
+      id: "create_a_document_from_text",
+      name: "Create Document From Text",
+      title: "Create Document From Text",
+      subtitle: "Create a new document from raw text.",
+      description: "Creates a new Google Doc in a specific folder/drive and optionally inserts an image.",
+      display_priority: 14,
+      help: "Enter details to create a doc. This action supports Shared Drives and specific folder placement.",
+      batch: false,
+      batch_size: 0,
+      bulk: false,
+      deprecated: false,
+      cursor_enabled: false,
+      has_config_fields: false,
+      retry_on_request: ["POST"],
+      retry_on_response: [500, 502, 503, 504],
+      max_retries: 1,
+      config_fields: { fields: async () => [] },
+      input_schema: {
+        fields: async (context: AppContext): Promise<Field[]> => {
+          // Concurrent fetch for folders and dynamic drive picklists
+          const [folders, drives] = await Promise.all([
+            getFoldersPicklist(context),
+            getDrivesPicklist(context)
+          ]);
+
+          return [
+            {
+              name: "documentName",
+              label: "Document Name",
+              type: "string",
+              control_type: "text",
+              optional: false,
+              default: "New Doc",
+              hint: "The title of the newly created document."
+            },
+            {
+              name: "documentContent",
+              label: "Document Content",
+              type: "string",
+              control_type: "text-area",
+              optional: false,
+              default: "Sample Text",
+              hint: "The text content for the document."
+            },
+            {
+              name: "driveId",
+              label: "Drive",
+              type: "string",
+              control_type: "select",
+              optional: true,
+              pick_list: drives, // Dynamic Drive selection
+              default: "root"
+            },
+            {
+              name: "folderId",
+              label: "Folder",
+              type: "string",
+              control_type: "select",
+              optional: true,
+              pick_list: folders,
+              default: "root"
+            },
+            {
+              name: "exportFormats",
+              label: "Export Formats",
+              type: "string",
+              control_type: "select",
+              optional: true,
+              pick_list: [
+                { label: "PDF", value: "pdf" },
+                { label: "Docx", value: "docx" },
+                { label: "TXT", value: "txt" }
+              ],
+              default: "pdf"
+            },
+            {
+              name: "imageUri",
+              label: "Insert Inline Image (Image URL)",
+              type: "string",
+              control_type: "text",
+              optional: true,
+              hint: "Public URL of an image to insert."
+            },
+            {
+              name: "imageIndex",
+              label: "Image location (Index)",
+              type: "number",
+              control_type: "number",
+              optional: true,
+              default: "1"
+            }
+          ];
+        }
+      },
+      output_schema: {
+        fields: async (context: AppContext): Promise<Field[]> => {
+          const sample = await formatDocumentForMapping(context, "1c3rBhnFnKCKgQHi5QTrF6WFaLZUdkxQZM22P1LaakNc");
+          return flattenAndGenerateSchema(sample);
+        }
+      },
+      execute: async (context: AppContext): Promise<ExecutionPayload> => {
+        const data = context.payload.data as any;
+
+        // Step 1: Create the file shell via Drive API to respect Drive/Folder placement
+        const driveMetadata: any = {
+          name: data.documentName,
+          mimeType: "application/vnd.google-apps.document",
+        };
+
+        // Determine parent: Use folderId if provided, otherwise fallback to driveId if it's not root
+        const parentId = data.folderId && data.folderId !== "root" ? data.folderId : (data.driveId !== "root" ? data.driveId : null);
+        if (parentId) {
+          driveMetadata.parents = [parentId];
+        }
+
+        const createRes = await makeGoogleCall(
+          context,
+          GOOGLE_DRIVE_API_BASE_URL,
+          "/files",
+          "POST",
+          driveMetadata,
+          { supportsAllDrives: true } // Required for Shared Drive support
+        );
+
+        if (createRes.error) return { statusCode: createRes.statusCode, data: { error: createRes.error } };
+        const docId = createRes.data.id;
+
+        // Step 2: BatchUpdate via Docs API to add content
+        const requests: any[] = [
+          { insertText: { text: data.documentContent, location: { index: 1 } } }
+        ];
+
+        if (data.imageUri) {
+          requests.push({
+            insertInlineImage: {
+              uri: data.imageUri,
+              location: { index: Number(data.imageIndex) || 1 }
+            }
+          });
+        }
+
+        await makeGoogleCall(
+          context,
+          GOOGLE_DOCS_API_BASE_URL,
+          `/documents/${docId}:batchUpdate`,
+          "POST",
+          { requests }
+        );
+
+        // Step 3: Fetch rich metadata and content exports
+        const richData = await formatDocumentForMapping(context, docId);
+
+        // Step 4: Handle "Export Format" preference by updating the primary 'File' key
+        const formatKey = data.exportFormats ? data.exportFormats.charAt(0).toUpperCase() + data.exportFormats.slice(1) : "Pdf";
+        richData["File"] = richData[`File ${formatKey}`] || richData["File Pdf"];
+
+        return { 
+          statusCode: 200, 
+          data: richData 
+        };
+      }
+    },
+    append_text_to_document: {
+      id: "append_text_to_document",
+      name: "Append Text To Document",
+      title: "Append Text To Document",
+      subtitle: "Adds new text at the end of a document.",
+      description: "Inserts text at the end of the specified document without overwriting existing content.",
+      display_priority: 1,
+      help: "Select a document and enter text. You can use the optional Drive and Folder filters to find your document easily.",
+      batch: false,
+      batch_size: 0,
+      bulk: false,
+      deprecated: false,
+      cursor_enabled: false,
+      has_config_fields: false,
+      retry_on_request: ["POST"],
+      retry_on_response: [500, 502, 503, 504],
+      max_retries: 1,
+      config_fields: { fields: async () => [] },
+      input_schema: {
+        fields: async (context: AppContext): Promise<Field[]> => {
+          // Use Promise.all to fetch picklists concurrently for a consistent UI
+          const [folders, documents, drives] = await Promise.all([
+            getFoldersPicklist(context),
+            getDocumentsPicklist(context),
+            getDrivesPicklist(context)
+          ]);
+
+          return [
+            {
+              name: "driveId",
+              label: "Drive",
+              type: "string",
+              control_type: "select",
+              optional: true,
+              pick_list: drives,
+              default: "root"
+            },
+            {
+              name: "folderId",
+              label: "Folder",
+              type: "string",
+              control_type: "select",
+              optional: true,
+              pick_list: folders,
+              default: "root"
+            },
+            {
+              name: "documentId",
+              label: "Document Name",
+              type: "string",
+              control_type: "select",
+              optional: false,
+              pick_list: documents,
+              hint: "Select the document to append text to."
+            },
+            {
+              name: "text",
+              label: "Text to Append",
+              type: "string",
+              control_type: "text-area",
+              optional: false,
+            },
+            {
+              name: "appendOnNewLine",
+              label: "Append Text on New Line?",
+              type: "boolean",
+              control_type: "select",
+              optional: true,
+              pick_list: [
+                { label: "true", value: true },
+                { label: "false", value: false },
+              ],
+              default: "true"
+            }
+          ];
+        }
+      },
+      output_schema: {
+        fields: async (context: AppContext): Promise<Field[]> => {
+          // Schema matches the rich enriched mapping format
+          const sample = await formatDocumentForMapping(context, "1c3rBhnFnKCKgQHi5QTrF6WFaLZUdkxQZM22P1LaakNc");
+          return flattenAndGenerateSchema(sample);
+        }
+      },
+      execute: async (context: AppContext): Promise<ExecutionPayload> => {
+        const { documentId, text, appendOnNewLine } = context.payload.data as any;
+
+        if (!documentId || documentId.length < 10) {
+          return { statusCode: 400, data: { error: "Please select a valid document from the dropdown." } };
+        }
+
+        // Fetch document structure to find the end index
+        const getDoc = await makeGoogleCall(context, GOOGLE_DOCS_API_BASE_URL, `/documents/${documentId}`, "GET");
+
+        if (getDoc.error || !getDoc.data || !getDoc.data.body) {
+          return {
+            statusCode: getDoc.statusCode || 500,
+            data: { error: getDoc.error || "Failed to retrieve document structure." }
+          };
+        }
+
+        const content = getDoc.data.body.content;
+        if (!content || content.length === 0) {
+          return { statusCode: 500, data: { error: "Document content is empty or inaccessible." } };
+        }
+
+        // Calculate insertion point
+        const endIndex = content[content.length - 1].endIndex - 1;
+        const textToInsert = (appendOnNewLine === true || appendOnNewLine === "true") ? `\n${text}` : text;
+
+        const body = {
+          requests: [{
+            insertText: {
+              text: textToInsert,
+              location: { index: Math.max(1, endIndex) }
+            }
+          }]
+        };
+
+        // Perform the update
+        const result = await makeGoogleCall(context, GOOGLE_DOCS_API_BASE_URL, `/documents/${documentId}:batchUpdate`, "POST", body);
+
+        if (result.error) {
+          return { statusCode: result.statusCode, data: { error: result.error } };
+        }
+
+        // Fetch enriched metadata and content for rich mapping
+        const richData = await formatDocumentForMapping(context, documentId);
+
+        return { 
+          statusCode: 200, 
+          data: richData 
+        };
+      }
+    },
+    find_and_replace_text: {
+      id: "find_and_replace_text",
+      name: "Find And Replace Text",
+      title: "Find And Replace Text",
+      subtitle: "Automatically find and replace specific text strings.",
+      description: "Searches for a specific string and replaces all occurrences with new text.",
+      display_priority: 2,
+      help: "Select a document and specify the text to find and replace. Use the optional Drive and Folder filters to find your document easily.",
+      batch: false,
+      batch_size: 0,
+      bulk: false,
+      deprecated: false,
+      cursor_enabled: false,
+      has_config_fields: false,
+      retry_on_request: ["POST"],
+      retry_on_response: [500, 502, 503, 504],
+      max_retries: 1,
+      config_fields: {
+        fields: async (context: AppContext): Promise<Field[]> => [],
+      },
+      input_schema: {
+        fields: async (context: AppContext): Promise<Field[]> => {
+          // Concurrent fetch for Drive, Folder, and Document picklists for optimal performance
+          const [folders, documents, drives] = await Promise.all([
+            getFoldersPicklist(context),
+            getDocumentsPicklist(context),
+            getDrivesPicklist(context)
+          ]);
+
+          return [
+            {
+              name: "driveId",
+              label: "Drive",
+              type: "string",
+              control_type: "select",
+              optional: true,
+              pick_list: drives,
+              default: "root"
+            },
+            {
+              name: "folderId",
+              label: "Folder",
+              type: "string",
+              control_type: "select",
+              optional: true,
+              pick_list: folders,
+              default: "root"
+            },
+            {
+              name: "documentId",
+              label: "Document Name",
+              type: "string",
+              control_type: "select",
+              optional: false,
+              pick_list: documents,
+              hint: "Select the document where you want to replace text.",
+            },
+            {
+              name: "findText",
+              label: "Find Text",
+              type: "string",
+              control_type: "text",
+              optional: false,
+              hint: "The text sequence you want to search for.",
+            },
+            {
+              name: "replaceText",
+              label: "Replace With",
+              type: "string",
+              control_type: "text",
+              optional: false,
+              hint: "The new text to insert in place of found text.",
+            },
+            {
+              name: "matchCase",
+              label: "Match Case",
+              type: "boolean",
+              control_type: "select",
+              optional: true,
+              pick_list: [
+                { label: "true", value: true },
+                { label: "false", value: false },
+              ],
+              default: "false",
+            },
+          ];
+        },
+      },
+      output_schema: {
+        fields: async (context: AppContext): Promise<Field[]> => {
+          // Schema matches the rich enriched mapping format (Owners, HTML, etc.)
+          const sample = await formatDocumentForMapping(context, "1c3rBhnFnKCKgQHi5QTrF6WFaLZUdkxQZM22P1LaakNc");
+          return flattenAndGenerateSchema(sample);
+        },
+      },
+      execute: async (context: AppContext): Promise<ExecutionPayload> => {
+        const { documentId, findText, replaceText, matchCase } = context.payload.data as any;
+    
+        if (!documentId || documentId.length < 10) {
+          return {
+            statusCode: 400,
+            data: { error: "Please select a valid document from the dropdown." },
+          };
+        }
+    
+        const body = {
+          requests: [
+            {
+              replaceAllText: {
+                replaceText: replaceText || "",
+                containsText: {
+                  text: findText || "",
+                  matchCase: matchCase === true || matchCase === "true",
+                },
+              },
+            },
+          ],
+        };
+    
+        // Perform global find and replace
+        const result = await makeGoogleCall(
+          context,
+          GOOGLE_DOCS_API_BASE_URL,
+          `/documents/${documentId}:batchUpdate`,
+          "POST",
+          body
+        );
+    
+        if (result.error) {
+          return { statusCode: result.statusCode, data: { error: result.error } };
+        }
+        
+        // Fetch enriched metadata and content via the helper for rich mapping
+        const richData = await formatDocumentForMapping(context, documentId);
+
+        return { 
+          statusCode: 200, 
+          data: richData // Returns full schema including Owners and HTML content
+        };
+      },
+    },
+    format_text: {
+      id: "format_text",
+      name: "Format Text",
+      title: "Format Text",
+      subtitle: "Change styling for selected text ranges.",
+      description: "Updates font size, weight, color, and alignment for a specific range of text.",
+      display_priority: 3,
+      help: "Select a document and provide indexes for formatting. Use hex codes for colors (e.g., #ff0000). Use the optional Drive and Folder filters to find your document easily.",
+      batch: false,
+      batch_size: 0,
+      bulk: false,
+      deprecated: false,
+      cursor_enabled: false,
+      has_config_fields: false,
+      retry_on_request: ["POST"],
+      retry_on_response: [500, 502, 503, 504],
+      max_retries: 1,
+      config_fields: { fields: async () => [] },
+      input_schema: {
+        fields: async (context: AppContext): Promise<Field[]> => {
+          // Concurrent fetch for Drive, Folder, and Document picklists for consistent UI
+          const [folders, documents, drives] = await Promise.all([
+            getFoldersPicklist(context),
+            getDocumentsPicklist(context),
+            getDrivesPicklist(context)
+          ]);
+
+          return [
+            {
+              name: "driveId",
+              label: "Drive",
+              type: "string",
+              control_type: "select",
+              optional: true,
+              pick_list: drives,
+              default: "root"
+            },
+            {
+              name: "folderId",
+              label: "Folder",
+              type: "string",
+              control_type: "select",
+              optional: true,
+              pick_list: folders,
+              default: "root"
+            },
+            {
+              name: "documentId",
+              label: "Document",
+              type: "string",
+              control_type: "select",
+              optional: false,
+              pick_list: documents,
+              hint: "Select the document to format."
+            },
+            {
+              name: "startIndex",
+              label: "Start position (Index)",
+              type: "number",
+              control_type: "number",
+              optional: false,
+              default: "1"
+            },
+            {
+              name: "endIndex",
+              label: "End position (Index)",
+              type: "number",
+              control_type: "number",
+              optional: false,
+              default: "10"
+            },
+            {
+              name: "formattingOptions",
+              label: "Formatting Options",
+              type: "string",
+              control_type: "select",
+              optional: true,
+              pick_list: [
+                { label: "Bold", value: "bold" },
+                { label: "Italic", value: "italic" },
+                { label: "Underline", value: "underline" },
+                { label: "Strikethrough", value: "strikethrough" }
+              ]
+            },
+            {
+              name: "fontSize",
+              label: "Font size (points)",
+              type: "number",
+              control_type: "number",
+              optional: true,
+              hint: "Point size (e.g., 12)"
+            },
+            {
+              name: "fontFamily",
+              label: "Font family",
+              type: "string",
+              control_type: "text",
+              optional: true,
+              hint: "e.g., 'Arial', 'Times New Roman'"
+            },
+            {
+              name: "textColor",
+              label: "Text color (hex)",
+              type: "string",
+              control_type: "text",
+              optional: true,
+              default: "#000000",
+              hint: "Hex code e.g., #000000"
+            },
+            {
+              name: "backgroundColor",
+              label: "Background color (hex)",
+              type: "string",
+              control_type: "text",
+              optional: true,
+              default: "#FFFFFF",
+              hint: "Hex code e.g., #FFFFFF"
+            },
+            {
+              name: "segmentId",
+              label: "Segment ID",
+              type: "string",
+              control_type: "text",
+              optional: true,
+              hint: "Empty for the main body."
+            },
+            {
+              name: "tabId",
+              label: "Tab ID",
+              type: "string",
+              control_type: "text",
+              optional: true,
+              hint: "The ID of the tab that contains the text."
+            }
+          ];
+        }
+      },
+      output_schema: {
+        fields: async (context: AppContext): Promise<Field[]> => {
+          // Schema matches the rich enriched mapping format
+          const sample = await formatDocumentForMapping(context, "1c3rBhnFnKCKgQHi5QTrF6WFaLZUdkxQZM22P1LaakNc");
+          return flattenAndGenerateSchema(sample);
+        }
+      },
+      execute: async (context: AppContext): Promise<ExecutionPayload> => {
+        const data = context.payload.data as any;
+        const textStyle: any = {};
+        
+        // Handle Formatting Options
+        if (data.formattingOptions) {
+          if (data.formattingOptions === "bold") textStyle.bold = true;
+          if (data.formattingOptions === "italic") textStyle.italic = true;
+          if (data.formattingOptions === "underline") textStyle.underline = true;
+          if (data.formattingOptions === "strikethrough") textStyle.strikethrough = true;
+        }
+        
+        if (data.fontSize) {
+          textStyle.fontSize = { magnitude: Number(data.fontSize), unit: "PT" };
+        }
+        
+        if (data.fontFamily) {
+          textStyle.weightedFontFamily = { fontFamily: data.fontFamily };
+        }
+  
+        // Utility for Hex to RGB conversion required by Google Docs API
+        const hexToRgb = (hex: string) => {
+          if (!/^#[0-9A-F]{6}$/i.test(hex)) return null;
+          return {
+            color: {
+              rgbColor: {
+                red: parseInt(hex.substring(1, 3), 16) / 255,
+                green: parseInt(hex.substring(3, 5), 16) / 255,
+                blue: parseInt(hex.substring(5, 7), 16) / 255
+              }
+            }
+          };
+        };
+  
+        if (data.textColor) {
+          const rgb = hexToRgb(data.textColor);
+          if (rgb) textStyle.foregroundColor = rgb;
+        }
+  
+        if (data.backgroundColor) {
+          const rgb = hexToRgb(data.backgroundColor);
+          if (rgb) textStyle.backgroundColor = rgb;
+        }
+  
+        const body = {
+          requests: [
+            {
+              updateTextStyle: {
+                textStyle,
+                range: { 
+                  startIndex: Number(data.startIndex), 
+                  endIndex: Number(data.endIndex),
+                  tabId: data.tabId || undefined
+                },
+                fields: Object.keys(textStyle).join(","),
+              }
+            }
+          ]
+        };
+  
+        // Execute the styling update
+        const result = await makeGoogleCall(
+          context, 
+          GOOGLE_DOCS_API_BASE_URL, 
+          `/documents/${data.documentId}:batchUpdate`, 
+          "POST", 
+          body
+        );
+  
+        if (result.error) return { statusCode: result.statusCode, data: { error: result.error } };
+
+        // Fetch enriched metadata and content for rich mapping
+        const richData = await formatDocumentForMapping(context, data.documentId);
+
+        return { 
+          statusCode: 200, 
+          data: richData // Full mapping schema with HTML content and metadata
+        };
+      }
+    },
+    insert_image: {
+      id: "insert_image",
+      name: "Insert Image",
+      title: "Insert Image",
+      subtitle: "Add an image to a document.",
+      description: "Inserts an image from a URL at a specific index in the document.",
+      display_priority: 4,
+      help: "Select a document and provide an image URL. Use the optional Drive and Folder filters to find your document easily.",
+      batch: false,
+      batch_size: 0,
+      bulk: false,
+      deprecated: false,
+      cursor_enabled: false,
+      has_config_fields: false,
+      retry_on_request: ["POST"],
+      retry_on_response: [500, 502, 503, 504],
+      max_retries: 1,
+    
+      config_fields: { fields: async () => [] },
+    
+      input_schema: {
+        fields: async (context: AppContext): Promise<Field[]> => {
+          // Concurrent fetch for Drive, Folder, and Document picklists for a consistent UI
+          const [folders, documents, drives] = await Promise.all([
+            getFoldersPicklist(context),
+            getDocumentsPicklist(context),
+            getDrivesPicklist(context)
+          ]);
+
+          return [
+            {
+              name: "driveId",
+              label: "Drive",
+              type: "string",
+              control_type: "select",
+              optional: true,
+              pick_list: drives,
+              default: "root"
+            },
+            {
+              name: "folderId",
+              label: "Folder",
+              type: "string",
+              control_type: "select",
+              optional: true,
+              pick_list: folders,
+              default: "root"
+            },
+            {
+              name: "documentId",
+              label: "Document",
+              type: "string",
+              control_type: "select",
+              optional: false,
+              pick_list: documents,
+              hint: "Select the document to insert the image into."
+            },
+            {
+              name: "uri",
+              label: "Image URL",
+              type: "string",
+              control_type: "text",
+              optional: false,
+              hint: "The public URL of the image (e.g., https://example.com/image.png)."
+            },
+            {
+              name: "startIndex",
+              label: "Insert position (Index)",
+              type: "number",
+              control_type: "number",
+              optional: false,
+              default: "1",
+              hint: "The zero-based index where the image should be inserted."
+            },
+            {
+              name: "width",
+              label: "Width (points)",
+              type: "number",
+              control_type: "number",
+              optional: true,
+              hint: "Optional width of the image in points."
+            },
+            {
+              name: "height",
+              label: "Height (points)",
+              type: "number",
+              control_type: "number",
+              optional: true,
+              hint: "Optional height of the image in points."
+            },
+            {
+              name: "segmentId",
+              label: "Segment ID",
+              type: "string",
+              control_type: "text",
+              optional: true,
+              hint: "ID of header, footer, or footnote. Leave blank for main body."
+            },
+            {
+              name: "tabId",
+              label: "Tab ID",
+              type: "string",
+              control_type: "text",
+              optional: true,
+              hint: "The ID of the tab to insert the image into."
+            }
+          ];
+        }
+      },
+    
+      output_schema: {
+        fields: async (context: AppContext): Promise<Field[]> => {
+          // Schema matches the rich enriched mapping format
+          const sample = await formatDocumentForMapping(context, "1c3rBhnFnKCKgQHi5QTrF6WFaLZUdkxQZM22P1LaakNc");
+          return flattenAndGenerateSchema(sample);
+        }
+      },
+    
+      execute: async (context: AppContext): Promise<ExecutionPayload> => {
+        const data = context.payload.data as any;
+    
+        if (!data.uri || !data.uri.startsWith("http")) {
+          return { statusCode: 400, data: { error: "A valid, public Image URL is required." } };
+        }
+    
+        const insertInlineImageReq: any = {
+          uri: data.uri,
+          location: {
+            index: Number(data.startIndex) || 1,
+            tabId: data.tabId || undefined,
+            segmentId: data.segmentId || undefined
+          }
+        };
+    
+        if (data.width || data.height) {
+          insertInlineImageReq.objectSize = {};
+          if (data.width) insertInlineImageReq.objectSize.width = { magnitude: Number(data.width), unit: "PT" };
+          if (data.height) insertInlineImageReq.objectSize.height = { magnitude: Number(data.height), unit: "PT" };
+        }
+    
+        const result = await makeGoogleCall(
+          context,
+          GOOGLE_DOCS_API_BASE_URL,
+          `/documents/${data.documentId}:batchUpdate`,
+          "POST",
+          { requests: [{ insertInlineImage: insertInlineImageReq }] }
+        );
+    
+        if (result.error) return { statusCode: result.statusCode, data: { error: result.error } };
+
+        // Fetch enriched metadata and content for rich mapping
+        const richData = await formatDocumentForMapping(context, data.documentId);
+
+        return { 
+          statusCode: 200, 
+          data: richData // Full schema including HTML content and metadata
+        };
+      }
+    },
+    insert_text: {
+      id: "insert_text",
+      name: "Insert Text",
+      title: "Insert Text",
+      subtitle: "Inserts text at a specific location.",
+      description: "Adds a string of text at a zero-based index within the document body or a specific segment.",
+      display_priority: 5,
+      help: "Select a document and provide text. Use the optional Drive and Folder filters to find your document easily.",
+      batch: false,
+      batch_size: 0,
+      bulk: false,
+      deprecated: false,
+      cursor_enabled: false,
+      has_config_fields: false,
+      retry_on_request: ["POST"],
+      retry_on_response: [500, 502, 503, 504],
+      max_retries: 1,
+      config_fields: { fields: async () => [] },
+      input_schema: {
+        fields: async (context: AppContext): Promise<Field[]> => {
+          // ✅ Concurrent fetch for Drive, Folder, and Document picklists
+          const [folders, documents, drives] = await Promise.all([
+            getFoldersPicklist(context),
+            getDocumentsPicklist(context),
+            getDrivesPicklist(context)
+          ]);
+
+          return [
+            {
+              name: "driveId",
+              label: "Drive",
+              type: "string",
+              control_type: "select",
+              optional: true,
+              pick_list: drives,
+              default: "root"
+            },
+            {
+              name: "folderId",
+              label: "Folder",
+              type: "string",
+              control_type: "select",
+              optional: true,
+              pick_list: folders,
+              default: "root"
+            },
+            {
+              name: "documentId",
+              label: "Document",
+              type: "string",
+              control_type: "select",
+              optional: false,
+              pick_list: documents,
+              hint: "Select the document to insert text into."
+            },
+            {
+              name: "text",
+              label: "Text to insert",
+              type: "string",
+              control_type: "text-area",
+              optional: false,
+              hint: "The content you want to add."
+            },
+            {
+              name: "startIndex",
+              label: "Insert position (Index)",
+              type: "number",
+              control_type: "number",
+              optional: false,
+              default: "1",
+              hint: "The zero-based index where the text should be inserted."
+            },
+            {
+              name: "segmentId",
+              label: "Segment ID",
+              type: "string",
+              control_type: "text",
+              optional: true,
+              hint: "ID of header, footer, or footnote. Leave blank for main body."
+            },
+            {
+              name: "tabId",
+              label: "Tab ID",
+              type: "string",
+              control_type: "text",
+              optional: true,
+              hint: "The ID of the tab to insert the text into."
+            }
+          ];
+        }
+      },
+      output_schema: {
+        fields: async (context: AppContext): Promise<Field[]> => {
+          // ✅ Schema now reflects the enriched metadata format
+          const sample = await formatDocumentForMapping(context, "1c3rBhnFnKCKgQHi5QTrF6WFaLZUdkxQZM22P1LaakNc");
+          return flattenAndGenerateSchema(sample);
+        }
+      },
+      execute: async (context: AppContext): Promise<ExecutionPayload> => {
+        const data = context.payload.data as any;
+
+        if (!data.documentId || data.documentId.length < 5) {
+          return { statusCode: 400, data: { error: "Please select a valid document." } };
+        }
+
+        const body = {
+          requests: [
+            {
+              insertText: {
+                text: data.text || "",
+                location: {
+                  index: Number(data.startIndex) || 1,
+                  segmentId: data.segmentId || undefined,
+                  tabId: data.tabId || undefined
+                }
+              }
+            }
+          ]
+        };
+
+        const result = await makeGoogleCall(
+          context,
+          GOOGLE_DOCS_API_BASE_URL,
+          `/documents/${data.documentId}:batchUpdate`,
+          "POST",
+          body
+        );
+
+        if (result.error) return { statusCode: result.statusCode, data: { error: result.error } };
+
+        // ✅ Fetch enriched metadata for consistent Sentence Case output
+        const richData = await formatDocumentForMapping(context, data.documentId);
+
+        return { 
+          statusCode: 200, 
+          data: richData 
+        };
+      }
+    },
+    delete_document: {
+      id: "delete_document",
+      name: "Delete Document",
+      title: "Delete Document",
+      subtitle: "Move a document to the trash.",
+      description: "Trashes a specific Google Document by its ID. It can be recovered from the Trash within 30 days.",
+      display_priority: 7,
+      help: "Select the document you wish to delete. Use the optional Drive and Folder filters to find your document easily.",
+      batch: false,
+      batch_size: 0,
+      bulk: false,
+      deprecated: false,
+      cursor_enabled: false,
+      has_config_fields: false,
+      retry_on_request: ["POST"],
+      retry_on_response: [500, 502, 503, 504],
+      max_retries: 1,
+      config_fields: { fields: async () => [] },
+      input_schema: {
+        fields: async (context: AppContext): Promise<Field[]> => {
+          // Concurrent fetch for Drive, Folder, and Document picklists for a consistent UI
+          const [folders, documents, drives] = await Promise.all([
+            getFoldersPicklist(context),
+            getDocumentsPicklist(context),
+            getDrivesPicklist(context)
+          ]);
+
+          return [
+            {
+              name: "driveId",
+              label: "Drive",
+              type: "string",
+              control_type: "select",
+              optional: true,
+              pick_list: drives,
+              default: "root"
+            },
+            {
+              name: "folderId",
+              label: "Folder",
+              type: "string",
+              control_type: "select",
+              optional: true,
+              pick_list: folders,
+              default: "root"
+            },
+            {
+              name: "documentId",
+              label: "Document",
+              type: "string",
+              control_type: "select",
+              optional: false,
+              pick_list: documents,
+              hint: "Select the document you want to move to the trash."
+            }
+          ];
+        }
+      },
+      output_schema: {
+        fields: async (context: AppContext): Promise<Field[]> => {
+          // Schema matches the rich enriched mapping format
+          const sample = await formatDocumentForMapping(context, "1c3rBhnFnKCKgQHi5QTrF6WFaLZUdkxQZM22P1LaakNc");
+          return flattenAndGenerateSchema(sample);
+        }
+      },
+      execute: async (context: AppContext): Promise<ExecutionPayload> => {
+        const data = context.payload.data as any;
+
+        if (!data.documentId || data.documentId.length < 5) {
+          return { statusCode: 400, data: { error: "Please select a valid document." } };
+        }
+
+        /**
+         * To delete a file in Google, we update its 'trashed' metadata property to true 
+         * using the Drive V3 API
+         */
+        const result = await makeGoogleCall(
+          context,
+          GOOGLE_DRIVE_API_BASE_URL,
+          `/files/${data.documentId}`,
+          "PATCH",
+          { trashed: true }
+        );
+
+        if (result.error) return { statusCode: result.statusCode, data: { error: result.error } };
+
+        // Fetch enriched metadata for the trashed document to provide a rich mapping output
+        const richData = await formatDocumentForMapping(context, data.documentId);
+
+        return { 
+          statusCode: 200, 
+          data: {
+            ...richData,
+            "Explicitly Trashed": true // Ensure the status is explicitly reflected
+          }
+        };
+      }
+    },
+    update_document_properties: {
+      id: "update_document_properties",
+      name: "Update Document Properties",
+      title: "Update Document Properties",
+      subtitle: "Update document layout and page settings.",
+      description: "Modifies document-wide properties such as background color, page size, margins, and header/footer settings.",
+      display_priority: 8,
+      help: "Select a document and provide layout values in points (PT). Use hex codes for colors (e.g., #FFFFFF). Use the optional Drive and Folder filters to find your document easily.",
+      batch: false,
+      batch_size: 0,
+      bulk: false,
+      deprecated: false,
+      cursor_enabled: false,
+      has_config_fields: false,
+      retry_on_request: ["POST"],
+      retry_on_response: [500, 502, 503, 504],
+      max_retries: 1,
+    
+      config_fields: { fields: async () => [] },
+    
+      input_schema: {
+        fields: async (context: AppContext): Promise<Field[]> => {
+          // Concurrent fetch for Drive, Folder, and Document picklists for a responsive UI
+          const [folders, documents, drives] = await Promise.all([
+            getFoldersPicklist(context),
+            getDocumentsPicklist(context),
+            getDrivesPicklist(context)
+          ]);
+
+          return [
+            {
+              name: "driveId",
+              label: "Drive",
+              type: "string",
+              control_type: "select",
+              optional: true,
+              pick_list: drives,
+              default: "root"
+            },
+            {
+              name: "folderId",
+              label: "Folder",
+              type: "string",
+              control_type: "select",
+              optional: true,
+              pick_list: folders,
+              default: "root"
+            },
+            {
+              name: "documentId",
+              label: "Document",
+              type: "string",
+              control_type: "select",
+              optional: false,
+              pick_list: documents,
+              hint: "Select the document to update properties for."
+            },
+            { name: "backgroundColor", label: "Background color (hex)", type: "string", optional: true, hint: "e.g., #FFFFFF" },
+            { name: "pageWidth", label: "Page width (points)", type: "number", optional: true },
+            { name: "pageHeight", label: "Page height (points)", type: "number", optional: true },
+            { name: "marginTop", label: "Top margin (points)", type: "number", optional: true },
+            { name: "marginBottom", label: "Bottom margin (points)", type: "number", optional: true },
+            { name: "marginLeft", label: "Left margin (points)", type: "number", optional: true },
+            { name: "marginRight", label: "Right margin (points)", type: "number", optional: true },
+            { name: "pageNumberStart", label: "Page number start", type: "number", optional: true },
+            {
+              name: "useFirstPageHeaderFooter",
+              label: "Use different first page header and footer",
+              type: "boolean",
+              optional: true
+            },
+            {
+              name: "useEvenPageHeaderFooter",
+              label: "Use different even page header and footer",
+              type: "boolean",
+              optional: true
+            }
+          ];
+        }
+      },
+    
+      output_schema: {
+        fields: async (context: AppContext): Promise<Field[]> => {
+          // Schema matches the rich enriched mapping format
+          const sample = await formatDocumentForMapping(context, "1c3rBhnFnKCKgQHi5QTrF6WFaLZUdkxQZM22P1LaakNc");
+          return flattenAndGenerateSchema(sample);
+        }
+      },
+    
+      execute: async (context: AppContext): Promise<ExecutionPayload> => {
+        const data = context.payload.data as any;
+        const documentStyle: any = {};
+    
+        // Hex to RGB conversion helper
+        const hexToRgb = (hex: string) => {
+          if (!/^#[0-9A-F]{6}$/i.test(hex)) return null;
+          return {
+            color: {
+              rgbColor: {
+                red: parseInt(hex.substring(1, 3), 16) / 255,
+                green: parseInt(hex.substring(3, 5), 16) / 255,
+                blue: parseInt(hex.substring(5, 7), 16) / 255
+              }
+            }
+          };
+        };
+    
+        if (data.backgroundColor) {
+          const rgb = hexToRgb(data.backgroundColor);
+          if (rgb) documentStyle.backgroundColor = rgb;
+        }
+    
+        if (data.pageWidth || data.pageHeight) {
+          documentStyle.pageSize = {
+            ...(data.pageWidth && { width: { magnitude: Number(data.pageWidth), unit: "PT" } }),
+            ...(data.pageHeight && { height: { magnitude: Number(data.pageHeight), unit: "PT" } })
+          };
+        }
+    
+        if (data.marginTop !== undefined) documentStyle.marginTop = { magnitude: Number(data.marginTop), unit: "PT" };
+        if (data.marginBottom !== undefined) documentStyle.marginBottom = { magnitude: Number(data.marginBottom), unit: "PT" };
+        if (data.marginLeft !== undefined) documentStyle.marginLeft = { magnitude: Number(data.marginLeft), unit: "PT" };
+        if (data.marginRight !== undefined) documentStyle.marginRight = { magnitude: Number(data.marginRight), unit: "PT" };
+    
+        if (data.pageNumberStart !== undefined) documentStyle.pageNumberStart = Number(data.pageNumberStart);
+        if (data.useFirstPageHeaderFooter !== undefined) documentStyle.useFirstPageHeaderFooter = data.useFirstPageHeaderFooter;
+        if (data.useEvenPageHeaderFooter !== undefined) documentStyle.useEvenPageHeaderFooter = data.useEvenPageHeaderFooter;
+    
+        const fields = Object.keys(documentStyle).join(",");
+        if (!fields) {
+          return { statusCode: 400, data: { error: "No document properties provided to update." } };
+        }
+    
+        const body = {
+          requests: [{ updateDocumentStyle: { documentStyle, fields } }]
+        };
+    
+        // Perform the layout update
+        const result = await makeGoogleCall(
+          context,
+          GOOGLE_DOCS_API_BASE_URL,
+          `/documents/${data.documentId}:batchUpdate`,
+          "POST",
+          body
+        );
+    
+        if (result.error) return { statusCode: result.statusCode, data: { error: result.error } };
+
+        // Fetch enriched metadata and content for rich mapping
+        const richData = await formatDocumentForMapping(context, data.documentId);
+
+        return { 
+          statusCode: 200, 
+          data: richData // Returns full schema including HTML content and metadata
+        };
+      }
+    },
+    find_a_document: {
+      id: "find_a_document",
+      name: "Find a Document",
+      title: "Find a Document",
+      subtitle: "Search for a document by its exact name.",
+      description: "Finds a document in Google Drive by name and returns full metadata, permissions, and export links.",
+      display_priority: 9,
+      help: "Enter the exact name of the document. This action supports Shared Drives. If not found, 'Search Was Found Status' returns false.",
+      batch: false,
+      batch_size: 0,
+      bulk: false,
+      deprecated: false,
+      cursor_enabled: false,
+      has_config_fields: false,
+      retry_on_request: ["GET"],
+      retry_on_response: [500, 502, 503, 504],
+      max_retries: 1,
+      config_fields: { fields: async () => [] },
+      input_schema: {
+        fields: async (context: AppContext): Promise<Field[]> => {
+          // Concurrent fetch for Drive and Folder picklists
+          const [folders, drives] = await Promise.all([
+            getFoldersPicklist(context),
+            getDrivesPicklist(context)
+          ]);
+
+          return [
+            {
+              name: "driveId",
+              label: "Drive",
+              type: "string",
+              control_type: "select",
+              optional: true,
+              pick_list: drives,
+              default: "root"
+            },
+            {
+              name: "folderId",
+              label: "Folder",
+              type: "string",
+              control_type: "select",
+              optional: true,
+              pick_list: folders,
+              default: "root",
+              hint: "Narrow your search to a specific folder."
+            },
+            {
+              name: "documentName", // ✅ Changed to text input
+              label: "Document Name",
+              type: "string",
+              control_type: "text",
+              optional: false,
+              hint: "Enter the exact name of the document to find."
+            },
+            {
+              name: "onMultipleFound",
+              label: "If multiple search results are found",
+              type: "string",
+              control_type: "select",
+              optional: true,
+              pick_list: [
+                { label: "Return first search result. (Default)", value: "first" },
+                { label: "Stop: halted status.", value: "halt" }
+              ],
+              default: "first"
+            },
+            {
+              name: "createIfMissing",
+              label: "Create Google Docs Document if it doesn't exist yet?",
+              type: "boolean",
+              control_type: "select",
+              optional: true,
+              pick_list: [
+                { label: "True", value: true },
+                { label: "False", value: false }
+              ],
+              default: "false"
+            }
+          ];
+        }
+      },
+      output_schema: {
+        fields: async (context: AppContext): Promise<Field[]> => {
+          const sample = await formatDocumentForMapping(context, "1c3rBhnFnKCKgQHi5QTrF6WFaLZUdkxQZM22P1LaakNc");
+          sample["Search Was Found Status"] = true;
+          return flattenAndGenerateSchema(sample);
+        }
+      },
+      execute: async (context: AppContext): Promise<ExecutionPayload> => {
+        const data = context.payload.data as any;
+
+        if (!data.documentName) {
+          return { statusCode: 400, data: { error: "Document Name is required." } };
+        }
+
+        // Escape single quotes for Google Drive V2 query syntax
+        const escapedName = data.documentName.replace(/'/g, "\\'");
+        let query = `title = '${escapedName}' and mimeType = 'application/vnd.google-apps.document' and trashed = false`;
+        
+        if (data.folderId && data.folderId !== "root") {
+          query += ` and '${data.folderId}' in parents`;
+        }
+
+        const searchParams = { 
+          q: query, 
+          maxResults: 10,
+          supportsAllDrives: true,
+          includeItemsFromAllDrives: true
+        };
+
+        // Step 1: Search using Drive V2 API
+        const res = await makeGoogleCall(context, "https://www.googleapis.com/drive/v2", "/files", "GET", null, searchParams);
+        if (res.error) return { statusCode: res.statusCode, data: { error: res.error } };
+
+        let files = res.data.items || [];
+
+        // Step 2: Handle creation if enabled and nothing found
+        if (files.length === 0 && (data.createIfMissing === true || data.createIfMissing === "true")) {
+           const driveMetadata: any = { 
+             title: data.documentName, 
+             mimeType: "application/vnd.google-apps.document" 
+           };
+           
+           const parentId = data.folderId && data.folderId !== "root" ? data.folderId : (data.driveId !== "root" ? data.driveId : null);
+           if (parentId) driveMetadata.parents = [{ id: parentId }];
+
+           const createRes = await makeGoogleCall(context, "https://www.googleapis.com/drive/v2", "/files", "POST", driveMetadata);
+           if (!createRes.error) files = [createRes.data];
+        }
+
+        // Step 3: Soft failure handling
+        if (files.length === 0) {
+          return { statusCode: 200, data: { "Search Was Found Status": false } };
+        }
+
+        if (files.length > 1 && data.onMultipleFound === "halt") {
+          return { statusCode: 400, data: { error: "Multiple documents found with that name." } };
+        }
+
+        // Step 4: Retrieve full metadata for the found file
+        const richData = await formatDocumentForMapping(context, files[0].id);
+        richData["Search Was Found Status"] = true;
+        
+        // Ensure no "zap" status keys exist
+        delete richData["Zap Search Was Found Status"];
+
+        return { statusCode: 200, data: richData };
+      }
+    }, 
+    get_document_content: {
+      id: "get_document_content",
+      name: "Get Document Content",
+      title: "Get Document Content",
+      subtitle: "Retrieve a clean lookup of document text and metadata.",
+      description: "Fetches aggregated text content and mapping metadata without technical JSON clutter.",
+      display_priority: 12,
+      help: "Select a document to retrieve its content. If the document is not found, the search status will return 'false'.",
+      batch: false,
+      batch_size: 0,
+      bulk: false,
+      deprecated: false,
+      cursor_enabled: false,
+      has_config_fields: false,
+      retry_on_request: ["GET"],
+      retry_on_response: [500, 502, 503, 504],
+      max_retries: 1,
+      config_fields: { fields: async () => [] },
+      input_schema: {
+        fields: async (context: AppContext): Promise<Field[]> => {
+          const [folders, documents, drives] = await Promise.all([
+            getFoldersPicklist(context),
+            getDocumentsPicklist(context),
+            getDrivesPicklist(context)
+          ]);
+
+          return [
+            {
+              name: "driveId",
+              label: "Drive",
+              type: "string",
+              control_type: "select",
+              optional: true,
+              pick_list: drives,
+              default: "root"
+            },
+            {
+              name: "folderId",
+              label: "Folder",
+              type: "string",
+              control_type: "select",
+              optional: true,
+              pick_list: folders,
+              default: "root"
+            },
+            {
+              name: "documentId",
+              label: "Document",
+              type: "string",
+              control_type: "select",
+              optional: false,
+              pick_list: documents,
+              hint: "Select the document to retrieve content from."
+            }
+          ];
+        }
+      },
+      output_schema: {
+        fields: async (context: AppContext): Promise<Field[]> => {
+          // Explicitly define the human-friendly mapping labels
+          const labels = {
+            "Document ID": "id",
+            "Document Title": "title",
+            "Text Content": "text",
+            "Revision ID": "rev",
+            "Search Was Found Status": true,
+            "File PDF": "hydrate",
+            "File DOCX": "hydrate",
+            "Web Link": "url"
+          };
+          return flattenAndGenerateSchema(labels);
+        }
+      },
+      execute: async (context: AppContext): Promise<ExecutionPayload> => {
+        const data = context.payload.data as any;
+
+        if (!data.documentId || data.documentId.length < 5) {
+          return { statusCode: 400, data: { error: "A valid Document ID is required." } };
+        }
+
+        // Fetch technical structure and Drive metadata concurrently
+        const [docRes, driveMetadata] = await Promise.all([
+          makeGoogleCall(context, GOOGLE_DOCS_API_BASE_URL, `/documents/${data.documentId}`, "GET"),
+          formatDocumentForMapping(context, data.documentId)
+        ]);
+
+        // Automated Soft Error Handling
+        if (docRes.error) {
+          if (docRes.statusCode === 404) {
+            return { statusCode: 200, data: { "Search Was Found Status": false } };
+          }
+          return { statusCode: docRes.statusCode, data: { error: docRes.error } };
+        }
+
+        const doc = docRes.data;
+
+        // --- Clean Text Extraction: Preserves newlines without double-stringification ---
+        let extractedText = "";
+        if (doc.body && doc.body.content) {
+          doc.body.content.forEach((element: any) => {
+            if (element.paragraph && element.paragraph.elements) {
+              element.paragraph.elements.forEach((el: any) => {
+                if (el.textRun && el.textRun.content) {
+                  extractedText += el.textRun.content;
+                }
+              });
+            }
+          });
+        }
+
+        // --- Clean Response Construction: Removed technical fields ---
+        const finalOutput = {
+          "Document ID": doc.documentId,
+          "Document Title": doc.title || "Untitled Document",
+          "Text Content": extractedText.trim(), // Returns as clean multiline text
+          "Revision ID": doc.revisionId,
+          "Search Was Found Status": true,
+
+          // Metadata extracted from Drive API
+          "File PDF": driveMetadata["File Pdf"],
+          "File DOCX": driveMetadata["File Docx"],
+          "Web Link": driveMetadata["Alternate Link"]
+        };
+
+        return { statusCode: 200, data: finalOutput };
+      }
+    },
+    get_documents_tab_content: {
+      id: "get_documents_tab_content",
+      name: "Get Documents Tab Content",
+      title: "Get Documents Tab Content",
+      subtitle: "Retrieve content organized by document tabs.",
+      description: "Fetches aggregated text content, tab structures, and metadata for mapping.",
+      display_priority: 13,
+      help: "Select a document to retrieve its content. This action aggregates data from all tabs into top-level fields for easy mapping.",
+      batch: false,
+      batch_size: 0,
+      bulk: false,
+      deprecated: false,
+      cursor_enabled: false,
+      has_config_fields: false,
+      retry_on_request: ["GET"],
+      retry_on_response: [500, 502, 503, 504],
+      max_retries: 1,
+      config_fields: { fields: async () => [] },
+      input_schema: {
+        fields: async (context: AppContext): Promise<Field[]> => {
+          const [folders, documents, drives] = await Promise.all([
+            getFoldersPicklist(context),
+            getDocumentsPicklist(context),
+            getDrivesPicklist(context)
+          ]);
+
+          return [
+            {
+              name: "driveId",
+              label: "Drive",
+              type: "string",
+              control_type: "select",
+              optional: true,
+              pick_list: drives,
+              default: "root"
+            },
+            {
+              name: "folderId",
+              label: "Folder",
+              type: "string",
+              control_type: "select",
+              optional: true,
+              pick_list: folders,
+              default: "root"
+            },
+            {
+              name: "documentId",
+              label: "Document",
+              type: "string",
+              control_type: "select",
+              optional: false,
+              pick_list: documents,
+              hint: "Select the document to retrieve tabbed content from."
+            }
+          ];
+        }
+      },
+      output_schema: {
+        fields: async (context: AppContext): Promise<Field[]> => {
+          const labels = {
+            "Document ID": "id",
+            "Document Title": "title",
+            "Text Content": "text",
+            "Revision ID": "rev",
+            "Document Style": {},
+            "Document Tabs": [],
+            "Headers": {},
+            "Footers": {},
+            "Footnotes": {},
+            "Lists": {},
+            "Search Was Found Status": true,
+            "File PDF": "hydrate",
+            "File DOCX": "hydrate"
+          };
+          return flattenAndGenerateSchema(labels);
+        }
+      },
+      execute: async (context: AppContext): Promise<ExecutionPayload> => {
+        const data = context.payload.data as any;
+
+        if (!data.documentId || data.documentId.length < 5) {
+          return { statusCode: 400, data: { error: "A valid Document ID is required." } };
+        }
+
+        const [docRes, driveMetadata] = await Promise.all([
+          makeGoogleCall(context, GOOGLE_DOCS_API_BASE_URL, `/documents/${data.documentId}`, "GET", null, { includeTabsContent: true }),
+          formatDocumentForMapping(context, data.documentId)
+        ]);
+
+        if (docRes.error) {
+          if (docRes.statusCode === 404) return { statusCode: 200, data: { "Search Was Found Status": false } };
+          return { statusCode: docRes.statusCode, data: { error: docRes.error } };
+        }
+
+        const doc = docRes.data;
+
+        // --- Aggregation Logic: Extract and clean up tabbed content ---
+        let aggregatedText = "";
+        const aggregatedHeaders = {};
+        const aggregatedFooters = {};
+        const aggregatedLists = {};
+
+        if (doc.tabs) {
+          doc.tabs.forEach((tab: any) => {
+            const tabDoc = tab.documentTab;
+            if (!tabDoc) return;
+
+            // Extract text across all tabs
+            if (tabDoc.body && tabDoc.body.content) {
+              tabDoc.body.content.forEach((element: any) => {
+                if (element.paragraph && element.paragraph.elements) {
+                  element.paragraph.elements.forEach((el: any) => {
+                    if (el.textRun && el.textRun.content) aggregatedText += el.textRun.content;
+                  });
+                }
+              });
+            }
+
+            // Consolidate technical objects
+            Object.assign(aggregatedHeaders, tabDoc.headers || {});
+            Object.assign(aggregatedFooters, tabDoc.footers || {});
+            Object.assign(aggregatedLists, tabDoc.lists || {});
+          });
+        }
+
+        // --- Clean Construction: Remove literal \r characters for smooth rendering ---
+        const cleanAggregatedText = aggregatedText
+          .replace(/\r\n/g, "\n")
+          .replace(/\r/g, "\n")
+          .trim();
+
+        const finalOutput = {
+          "Document ID": doc.documentId,
+          "Document Title": doc.title || "Untitled Document",
+          "Revision ID": doc.revisionId,
+          "Text Content": cleanAggregatedText, // Patched multiline string
+          "Document Style": doc.documentStyle || {},
+          "Document Tabs": doc.tabs || [], 
+          "Headers": aggregatedHeaders,
+          "Footers": aggregatedFooters,
+          "Footnotes": doc.footnotes || {},
+          "Suggested Changes": doc.suggestedChanges || {},
+          "Named Ranges": doc.namedRanges || {},
+          "Lists": aggregatedLists,
+          "Positioned Objects": doc.positionedObjects || {},
+          "Inline Objects": doc.inlineObjects || {},
+          "Search Was Found Status": true,
+          "File PDF": driveMetadata["File Pdf"],
+          "File DOCX": driveMetadata["File Docx"],
+          "Web Link": driveMetadata["Alternate Link"]
+        };
+
+        return { statusCode: 200, data: finalOutput };
+      }
+    },
+},
+
+  object_definitions: {},
+  pick_lists: {},
+  methods: {
+    test: async (context: AppContext) => (await makeGoogleCall(context, GOOGLE_DRIVE_API_BASE_URL, "/about?fields=user", "GET")).statusCode === 200,
+    authorize: async () => ({}),
+    refresh: async () => ({}),
+    identity: async () => ({}),
+    validate: async () => ({}),
+    pkce: async () => ({})
+  },
+  streams: {}
+};
+
+export default googledocs;
